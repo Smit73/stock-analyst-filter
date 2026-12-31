@@ -1,27 +1,72 @@
 import random
 import time
 from io import StringIO
+from urllib.parse import quote
 
 import pandas as pd
 import requests
 import yfinance as yf
 
-# Wikimedia blocks bare/truncated User-Agent strings on cloud runner IPs; use a full header consistently.
+# Wikimedia's User-Agent Policy blocks spoofed browser UAs from cloud IPs with HTTP 429.
+# Use an honest identifying User-Agent and the official MediaWiki Action API.
 WIKI_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
+        "StockAnalystFilter/1.0 "
+        "(https://github.com/Smit73/stock-analyst-filter) python-requests"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
+    "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
 }
 
+WIKI_API_URL = "https://en.wikipedia.org/w/api.php"
+WIKI_SESSION = requests.Session()
+WIKI_SESSION.headers.update(WIKI_HEADERS)
 
-def _fetch_wiki_tables(url):
-    """Fetches all HTML tables from a Wikipedia page using browser headers."""
-    response = requests.get(url, headers=WIKI_HEADERS, timeout=20)
-    response.raise_for_status()
+
+def _request_with_backoff(url, params=None, max_attempts=3):
+    """Performs a polite GET request with retry/backoff for HTTP 429 and transient 5xx."""
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            response = WIKI_SESSION.get(url, params=params, timeout=25)
+            if response.status_code in (429, 500, 502, 503, 504):
+                retry_after = response.headers.get("Retry-After")
+                wait_seconds = (
+                    float(retry_after)
+                    if retry_after and retry_after.isdigit()
+                    else float(2 ** (attempt + 1))
+                )
+                if attempt < max_attempts - 1:
+                    time.sleep(min(wait_seconds, 15.0))
+                    continue
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts - 1:
+                time.sleep(float(2 ** (attempt + 1)))
+    raise last_exc
+
+
+def _fetch_wiki_tables(page_title):
+    """Fetches HTML tables for a Wikipedia page via the MediaWiki Action API with HTML fallback."""
+    api_params = {
+        "action": "parse",
+        "page": page_title,
+        "prop": "text",
+        "redirects": "1",
+        "format": "json",
+    }
+    try:
+        response = _request_with_backoff(WIKI_API_URL, params=api_params)
+        payload = response.json()
+        html = payload.get("parse", {}).get("text", {}).get("*")
+        if html:
+            return pd.read_html(StringIO(html))
+    except Exception as api_err:
+        print(f"MediaWiki API fallback for '{page_title}': {api_err}")
+
+    direct_url = f"https://en.wikipedia.org/wiki/{quote(page_title, safe='/_()-')}"
+    response = _request_with_backoff(direct_url)
     return pd.read_html(StringIO(response.text))
 
 
@@ -53,9 +98,8 @@ def _extract_tickers_from_tables(tables, candidate_cols, min_rows=10, suffix="")
 
 def get_sp500_tickers():
     """Scrapes S&P 500 constituent tickers from Wikipedia."""
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
     try:
-        tables = _fetch_wiki_tables(url)
+        tables = _fetch_wiki_tables("List_of_S&P_500_companies")
         return _extract_tickers_from_tables(tables, ["Symbol", "Ticker"], min_rows=400)
     except Exception as e:
         print(f"Error getting S&P 500 list: {e}")
@@ -64,28 +108,23 @@ def get_sp500_tickers():
 
 def get_nasdaq100_tickers():
     """Scrapes Nasdaq-100 constituent tickers from Wikipedia."""
-    urls = [
-        "https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies",
-        "https://en.wikipedia.org/wiki/Nasdaq-100",
-    ]
-    for url in urls:
+    for page_title in ("List_of_NASDAQ-100_companies", "Nasdaq-100"):
         try:
-            tables = _fetch_wiki_tables(url)
+            tables = _fetch_wiki_tables(page_title)
             tickers = _extract_tickers_from_tables(
                 tables, ["Ticker", "Symbol", "Ticker symbol"], min_rows=80
             )
             if tickers:
                 return tickers
         except Exception as e:
-            print(f"Error getting Nasdaq-100 list from {url}: {e}")
+            print(f"Error getting Nasdaq-100 list from {page_title}: {e}")
     return []
 
 
 def get_russell1000_tickers():
     """Scrapes Russell 1000 constituent tickers from Wikipedia."""
-    url = "https://en.wikipedia.org/wiki/List_of_Russell_1000_companies"
     try:
-        tables = _fetch_wiki_tables(url)
+        tables = _fetch_wiki_tables("List_of_Russell_1000_companies")
         tickers = _extract_tickers_from_tables(
             tables, ["Symbol", "Ticker", "Ticker symbol"], min_rows=500
         )
@@ -99,9 +138,8 @@ def get_russell1000_tickers():
 
 def get_tsx_composite_tickers():
     """Scrapes S&P/TSX Composite Index constituent tickers from Wikipedia."""
-    url = "https://en.wikipedia.org/wiki/S%26P/TSX_Composite_Index"
     try:
-        tables = _fetch_wiki_tables(url)
+        tables = _fetch_wiki_tables("S&P/TSX_Composite_Index")
         return _extract_tickers_from_tables(
             tables, ["Ticker", "Symbol", "Ticker symbol"], min_rows=100, suffix=".TO"
         )
@@ -221,8 +259,11 @@ def fetch_analyst_data(tickers):
 
 if __name__ == "__main__":
     sp500 = get_sp500_tickers()
+    time.sleep(1.0)
     nasdaq = get_nasdaq100_tickers()
+    time.sleep(1.0)
     russell = get_russell1000_tickers()
+    time.sleep(1.0)
     tsx = get_tsx_composite_tickers()
     custom = get_custom_tickers()
 
